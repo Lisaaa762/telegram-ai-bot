@@ -1,0 +1,147 @@
+from telegram import Update, ReplyKeyboardMarkup, KeyboardButton
+from telegram.ext import Application, CommandHandler, MessageHandler, ContextTypes, filters
+from deep_translator import GoogleTranslator
+import requests
+import re
+from io import BytesIO
+
+TOKEN = ""
+POLLINATIONS_TEXT_API = ""
+POLLINATIONS_IMAGE_API = ""
+
+TEXT_MODELS = {
+    "gpt-3": "text-davinci-003",
+    "gpt-4": "gpt-4-turbo",
+    "llama2": "llama-2-70b"
+}
+
+def split_text(text: str, max_len: int = 4000) -> list:
+    parts = []
+    while text:
+        split_at = text.rfind('\n', 0, max_len) + 1 or max_len
+        parts.append(text[:split_at].strip())
+        text = text[split_at:].lstrip()
+    return parts
+
+def get_main_keyboard():
+    return ReplyKeyboardMarkup(
+        [
+            [KeyboardButton("Переводчик"), KeyboardButton("AI-Агент")],
+            [KeyboardButton("🎨 Генерация изображений")]
+        ],
+        resize_keyboard=True,
+        input_field_placeholder="Выберите действие"
+    )
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        "🚀 Добро пожаловать! Выберите режим:",
+        reply_markup=get_main_keyboard()
+    )
+
+async def switch_to_translator(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Обработчик команды /translator"""
+    context.user_data.pop("mode", None)
+    await update.message.reply_text(
+        "🌍 Режим переводчика активирован",
+        reply_markup=get_main_keyboard()
+    )
+
+async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    text = update.message.text
+    user_id = update.message.from_user.id
+
+    try:
+        if text == "Переводчик":
+            await switch_to_translator(update, context)
+            return
+
+        elif text == "AI-Агент":
+            context.user_data["mode"] = "pollinations_text"
+            await update.message.reply_text(
+                "🔮 Режим AI-агента активирован.",
+                reply_markup=get_main_keyboard()
+            )
+            return
+
+        elif text == "🎨 Генерация изображений":
+            context.user_data["mode"] = "image_gen"
+            await update.message.reply_text(
+                "🎨 Введите описание изображения."
+            )
+            return
+
+        current_mode = context.user_data.get("mode")
+
+        if current_mode == "pollinations_text":
+            typing_msg = await update.message.reply_text("🤖 AI-агент думает...")
+            
+            response = requests.post(
+                POLLINATIONS_TEXT_API,
+                json={
+                    "model": TEXT_MODELS["gpt-4"],
+                    "messages": [{"role": "user", "content": text}],
+                    "temperature": 0.7
+                }
+            )
+            
+            if response.status_code == 200:
+                answer = response.json()["choices"][0]["message"]["content"]
+                answer_parts = split_text(answer)
+                
+                await update.message.reply_text(f"📚 Ответ содержит {len(answer_parts)} частей:")
+                
+                for i, part in enumerate(answer_parts, 1):
+                    await update.message.reply_text(
+                        f"📖 Часть {i}:\n\n{part}", 
+                        disable_web_page_preview=True
+                    )
+            else:
+                await update.message.reply_text("❌ Ошибка генерации текста")
+
+            await context.bot.delete_message(
+                chat_id=update.message.chat_id,
+                message_id=typing_msg.message_id
+            )
+
+        elif current_mode == "image_gen":
+            typing_msg = await update.message.reply_text("🎨 Генерация изображения...")
+            
+            prompt_en = GoogleTranslator(source='auto', target='en').translate(text)
+            final_prompt = f"{prompt_en}, 4k detailed, digital art"
+            
+            response = requests.get(f"{POLLINATIONS_IMAGE_API}{final_prompt}")
+            
+            if response.status_code == 200:
+                await update.message.reply_photo(
+                    photo=BytesIO(response.content),
+                    caption=f"🖼 Результат для: {text}"
+                )
+            else:
+                await update.message.reply_text("❌ Ошибка генерации изображения")
+
+            await context.bot.delete_message(
+                chat_id=update.message.chat_id,
+                message_id=typing_msg.message_id
+            )
+
+        else:
+            if re.search(r'[а-яёА-ЯЁ]', text):
+                translation = GoogleTranslator(source='ru', target='en').translate(text)
+                lang_info = "🇷🇺 → 🇺🇸"
+            else:
+                translation = GoogleTranslator(source='auto', target='ru').translate(text)
+                lang_info = "🇺🇸 → 🇷🇺"
+            
+            await update.message.reply_text(f"{lang_info}\n\n{translation}")
+
+    except Exception as e:
+        await update.message.reply_text(f"❌ Ошибка: {str(e)}")
+
+if __name__ == '__main__':
+    app = Application.builder().token(TOKEN).build()
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("translator", switch_to_translator))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
+    print("Бот запущен! 🚀")
+    app.run_polling()
